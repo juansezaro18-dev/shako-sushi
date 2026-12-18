@@ -38,6 +38,9 @@ const rangoNegocio = (fechaStr) => {
 const fechaCorta = (f) => { const d = new Date(f+"T12:00:00"); return d.toLocaleDateString("es-AR",{weekday:"long"})+" "+d.getDate()+"/"+(d.getMonth()+1); };
 // Estados de un pedido que todavía no terminó
 const ESTADOS_ACTIVOS = ["pendiente_pago","nuevo","preparando","listo"];
+// Pedido cargado para otro día (ej: el 18 se toma un pedido para el 24): se guarda con la fecha de ese día
+// y hasta entonces no aparece en los pedidos de hoy ni en la caja, solo en "Programados".
+const esProgramado = (o) => Number(o.created_at) >= rangoNegocio(fechaNegocio())[1];
 // "HH:MM" de ahora
 const horaAhora = () => { const n = new Date(); return n.getHours().toString().padStart(2,"0")+":"+n.getMinutes().toString().padStart(2,"0"); };
 
@@ -249,7 +252,10 @@ const MENU_DEFAULT = [
 
 const fmt     = (n) => `$${Number(n).toLocaleString("es-AR")}`;
 const genId   = () => Date.now().toString(36) + Math.random().toString(36).slice(2,7);
-const timeAgo = (ts) => { const d=Math.floor((Date.now()-Number(ts))/1000); return d<60?`${d}s`:d<3600?`${Math.floor(d/60)}min`:`${Math.floor(d/3600)}h`; };
+const timeAgo = (ts) => { const d=Math.floor((Date.now()-Number(ts))/1000);
+  if (d<0) { const f=new Date(Number(ts)), hh=f.toLocaleTimeString("es-AR",{hour:"2-digit",minute:"2-digit",hour12:false});
+    return fechaNegocio(f)===fechaNegocio() ? `para las ${hh}` : `para el ${f.toLocaleDateString("es-AR",{weekday:"short"})} ${f.getDate()}/${f.getMonth()+1} ${hh}`; }
+  return d<60?`${d}s`:d<3600?`${Math.floor(d/60)}min`:`${Math.floor(d/3600)}h`; };
 
 // Parse Argentine address into parts (handles La Plata/GBA formats)
 const parseDireccion = (dir) => {
@@ -2666,7 +2672,8 @@ function AdminView({ onExit, menu, saveMenu, appConfig=CONFIG, saveAppConfig }) 
   const topProds = Object.values(prodMap).sort((a,b)=>b.qty-a.qty).slice(0,8);
   const todayStr = new Date().toLocaleDateString("es-AR",{weekday:"long",day:"numeric",month:"long"});
   const filtered = (() => {
-    if (filter==="activos") return orders.filter(o=>ESTADOS_ACTIVOS.includes(o.status));
+    if (filter==="activos") return orders.filter(o=>ESTADOS_ACTIVOS.includes(o.status)&&!esProgramado(o));
+    if (filter==="programados") return orders.filter(o=>ESTADOS_ACTIVOS.includes(o.status)&&esProgramado(o)).sort((a,b)=>Number(a.created_at)-Number(b.created_at));
     if (filter==="entregados") {
       // Los pedidos de la página de historial, con la versión más nueva si también están en memoria
       const byId = {}; orders.forEach(o => { byId[o.id] = o; });
@@ -2688,13 +2695,15 @@ function AdminView({ onExit, menu, saveMenu, appConfig=CONFIG, saveAppConfig }) 
       });
       return [...indiv,...Object.values(sesMap)].sort((a,b)=>Number(b.created_at)-Number(a.created_at));
     }
-    return orders.filter(o=>o.status===filter);
+    return orders.filter(o=>o.status===filter&&!esProgramado(o));
   })();
+  const ordersDeHoy = orders.filter(o=>!esProgramado(o));
   const counts   = {
-    pendiente_pago: orders.filter(o=>o.status==="pendiente_pago").length,
-    nuevo:     orders.filter(o=>o.status==="nuevo").length,
-    preparando:orders.filter(o=>o.status==="preparando").length,
-    listo:     orders.filter(o=>o.status==="listo").length,
+    pendiente_pago: ordersDeHoy.filter(o=>o.status==="pendiente_pago").length,
+    nuevo:     ordersDeHoy.filter(o=>o.status==="nuevo").length,
+    preparando:ordersDeHoy.filter(o=>o.status==="preparando").length,
+    listo:     ordersDeHoy.filter(o=>o.status==="listo").length,
+    programados: orders.filter(o=>ESTADOS_ACTIVOS.includes(o.status)&&esProgramado(o)).length,
   };
   // Filtros de la sección Pedidos (con contador) y secciones principales del panel
   const FILTROS_PEDIDOS = [
@@ -2703,6 +2712,8 @@ function AdminView({ onExit, menu, saveMenu, appConfig=CONFIG, saveAppConfig }) 
     {key:"nuevo",          label:"Nuevos",         val:counts.nuevo,          dot:"#CC1F1F"},
     {key:"preparando",     label:"En preparación", val:counts.preparando,     dot:"#D97706"},
     {key:"listo",          label:"Listos",         val:counts.listo,          dot:"#16A34A"},
+    // Pedidos cargados para otro día: se ven acá hasta que llega su día
+    ...(counts.programados>0||filter==="programados" ? [{key:"programados", label:"Programados", val:counts.programados, dot:"#7C3AED"}] : []),
     // Total histórico de entregados, contado en Supabase (antes contaba lo cargado en pantalla, con tope de 1000, y se clavaba)
     {key:"entregados",     label:"Historial",      val:totalEntregados ?? 0,  dot:"#A1A1AA"},
   ];
@@ -4210,6 +4221,10 @@ function NuevoPedidoAdmin({ menu, mesaId, onClose, onOrderPlaced, appConfig=CONF
   const menuVis = menu.map(c=>({...c,items:c.items.filter(i=>i.disponible!==false)})).filter(c=>c.items.length>0);
   const [cart,     setCart]     = useState([]);
   const [form,     setForm]     = useState({nombre:"",telefono:"",tipo:mesaId?"mesa":"retiro",calle:"",numero:"",entreCalle:"",piso:"",barrio:"",pago:"efectivo",notas:"",dni:"",envio:0,zona_envio:"",horaEntrega:""});
+  // Día del pedido: hoy, o uno más adelante si lo encargan con anticipación
+  const hoyNeg = fechaNegocio();
+  const [fechaPedido, setFechaPedido] = useState(hoyNeg);
+  const paraOtroDia = !mesaId && fechaPedido > hoyNeg;
   const [loading,  setLoading]  = useState(false);
   const [dniFound, setDniFound] = useState(false);
   const [search,   setSearch]   = useState("");
@@ -4297,8 +4312,16 @@ function NuevoPedidoAdmin({ menu, mesaId, onClose, onOrderPlaced, appConfig=CONF
     const descLabel = descuentoMonto>0
       ? `Desc: -${fmt(descuentoMonto)}${descTipo==="porcentaje"?` (${descValorNum}%)`:""}`
       : "";
-    const notasAdmin = [he2?`Entrega ${he2}`:"", descLabel, form.notas].filter(Boolean).join(" | ");
-    const order = { id:genId(), ...formRest2, nombre:orderNombre, entrecalle:ec2||"", notas:notasAdmin, items:cart, subtotal:subtotalCart, total:total+envioAdmin, envio:envioAdmin, source:"admin", status:"nuevo", descuento: descuentoMonto>0?descuentoMonto:null, created_at:Date.now(), mesa_id: mesaId||"", mesa_session: mesaSession2 };
+    // Pedido para otro día: queda con la fecha (y la hora de entrega, o la de apertura) de ese día
+    let createdAt = Date.now(), paraLabel = "";
+    if (paraOtroDia) {
+      const [y, mo, d] = fechaPedido.split("-").map(Number);
+      const [hh, mm] = he2 ? he2.split(":").map(Number) : [appConfig.abreH, appConfig.abreM];
+      createdAt = new Date(y, mo-1, d, hh, mm, 0).getTime();
+      paraLabel = `PARA EL ${fechaCorta(fechaPedido).toUpperCase()}`;
+    }
+    const notasAdmin = [paraLabel, he2?`Entrega ${he2}`:"", descLabel, form.notas].filter(Boolean).join(" | ");
+    const order = { id:genId(), ...formRest2, nombre:orderNombre, entrecalle:ec2||"", notas:notasAdmin, items:cart, subtotal:subtotalCart, total:total+envioAdmin, envio:envioAdmin, source:"admin", status:"nuevo", descuento: descuentoMonto>0?descuentoMonto:null, created_at:createdAt, mesa_id: mesaId||"", mesa_session: mesaSession2 };
     const { error: insErr } = await supabase.from("orders").insert(order);
     if (insErr) {
       setLoading(false);
@@ -4320,6 +4343,8 @@ function NuevoPedidoAdmin({ menu, mesaId, onClose, onOrderPlaced, appConfig=CONF
         supabase.from("customers").update({direccion, nombre: order.nombre}).eq("id", cu[0].id).then(()=>{});
       }
     }
+    // El ticket del pedido programado sale en el momento (con la fecha del día que se entrega)
+    if (paraOtroDia) printTicket(order);
     onOrderPlaced();
     onClose();
     setLoading(false);
@@ -4556,6 +4581,16 @@ function NuevoPedidoAdmin({ menu, mesaId, onClose, onOrderPlaced, appConfig=CONF
             </div>
           </div>
         </>}
+        {!mesaId&&(
+          <div style={{marginTop:10}}>
+            <div style={{fontSize:11,color:"var(--text3)",marginBottom:5,fontFamily:"'Barlow Condensed',sans-serif",fontWeight:700}}>DÍA DEL PEDIDO</div>
+            <input type="date" value={fechaPedido} min={hoyNeg} onChange={e=>setFechaPedido(e.target.value && e.target.value>=hoyNeg ? e.target.value : hoyNeg)}
+              style={{width:"100%",padding:"10px 12px",background:paraOtroDia?"#F5F3FF":"var(--bg2)",border:`1px solid ${paraOtroDia?"#7C3AED":"var(--border)"}`,borderRadius:10,fontSize:13,color:"var(--text)"}}/>
+            {paraOtroDia&&<div style={{fontSize:12,color:"#6D28D9",marginTop:6,lineHeight:1.4}}>
+              Pedido para el <b>{fechaCorta(fechaPedido)}</b>. El ticket se imprime ahora; el pedido no aparece en los de hoy: se ve en <b>Pedidos → Programados</b> y pasa a la lista (y a la caja) ese día.
+            </div>}
+          </div>
+        )}
         <div style={{marginTop:10}}>
           <div style={{fontSize:11,color:"var(--text3)",marginBottom:5,fontFamily:"'Barlow Condensed',sans-serif",fontWeight:700}}>HORA DE ENTREGA / RETIRO</div>
           <select value={form.horaEntrega} onChange={e=>setForm(p=>({...p,horaEntrega:e.target.value}))}
@@ -4573,7 +4608,7 @@ function NuevoPedidoAdmin({ menu, mesaId, onClose, onOrderPlaced, appConfig=CONF
 
       <button className="btn" onClick={placeOrder} disabled={!cart.length||((!mesaId)&&!form.nombre.trim())||loading}
         style={{width:"100%",padding:"15px 0",borderRadius:14,fontSize:17,fontWeight:800,background:(cart.length&&(mesaId||form.nombre.trim()))?"#16A34A":"var(--border)",color:(cart.length&&(mesaId||form.nombre.trim()))?"#fff":"var(--text4)",boxShadow:(cart.length&&(mesaId||form.nombre.trim()))?"0 6px 20px rgba(22,163,74,.3)":"none",transition:"all .2s",fontFamily:"'Barlow Condensed',sans-serif",letterSpacing:.5}}>
-        {loading?"CREANDO PEDIDO...":`CONFIRMAR PEDIDO · ${fmt(total)}`}
+        {loading?"CREANDO PEDIDO...":`${paraOtroDia?"PROGRAMAR PEDIDO":"CONFIRMAR PEDIDO"} · ${fmt(total)}`}
       </button>
       {modalAdminItem&&<ItemModal item={modalAdminItem} onClose={()=>setModalAdminItem(null)} onConfirm={(sel,precio,qty=1)=>{for(let i=0;i<qty;i++)add(modalAdminItem,sel,precio);setModalAdminItem(null);}}/>}
       {modalKiloItem&&(
